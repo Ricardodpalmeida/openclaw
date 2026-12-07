@@ -4,6 +4,10 @@ import { MAX_CODE_MODE_PENDING_TOOL_CALLS } from "./code-mode-worker-types.js";
 /** Console is guest-only diagnostic text, not a host logging capability. */
 export const CODE_MODE_CONTROLLER_SOURCE = String.raw`
 (() => {
+  // Stack-trace call sites expose frame functions (QuickJS: every frame; V8:
+  // sloppy frames). Strict mode and a closed hook keep the bridge below private.
+  "use strict";
+  Object.defineProperty(Error, "prepareStackTrace", { value: undefined, writable: false, configurable: false });
   const output = [];
   const pending = new Map();
   const queued = new Map();
@@ -355,22 +359,17 @@ export const CODE_MODE_CONTROLLER_SOURCE = String.raw`
       }
       return Object.freeze(object);
     }
-    return safe(value.value);
+    // Producers normalize these guest-owned values; a second JSON copy can OOM into safe()'s text fallback.
+    return value.value;
   }
 
   function settle(id, ok, payload) {
     const entry = pending.get(String(id));
     if (!entry) return false;
+    // Host replies are encoded JSON. Decoding failure must terminate the cell;
+    // resolving raw transport text would silently change the tool result's type.
+    const parsed = parseJson(payload);
     pending.delete(String(id));
-    // Workers pass host-encoded strings; avoid guest-mutable String coercion.
-    let parsed = null;
-    if (typeof payload === "string") {
-      try {
-        parsed = parseJson(payload);
-      } catch {
-        parsed = payload;
-      }
-    }
     if (ok) {
       entry.resolve(parsed);
     } else {
@@ -428,7 +427,7 @@ export const CODE_MODE_CONTROLLER_SOURCE = String.raw`
   const skills = Object.freeze({
     list: (offset = 0) => request("skillsList", [offset]),
     search: (query, limit) => request("skillsSearch", limit === undefined ? [query] : [query, limit]),
-    read: (name) => request("skillsRead", [name]),
+    read: (name, relativePath) => request("skillsRead", relativePath === undefined ? [name] : [name, relativePath]),
   });
 
   const results = Object.freeze({
@@ -559,7 +558,10 @@ export const CODE_MODE_CONTROLLER_SOURCE = String.raw`
       describe: {
         value: isMcp
           ? () => request("namespace", [binding.namespaceId, [path[0], "$api"], [path.slice(1).join("."), { schema: true }]])
-          : () => request("describe", [callableName]),
+          : (options) => request("describe", [
+              callableName,
+              options?.includeRarelyNeededOutputSchema === true ? "outputSchema" : undefined,
+            ]),
         enumerable: true,
       },
       toJSON: { value: () => {
